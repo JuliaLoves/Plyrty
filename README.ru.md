@@ -73,6 +73,69 @@ plyrtySetSource('#myVideo', 'https://example.com/video.m3u8', 'application/x-mpe
     });
 ```
 
+### Постер и мини-кадры на таймлайне
+
+**Постер** — картинка-превью, которая показывается до начала воспроизведения. Плеер читает стандартный атрибут `poster` или `data-poster` (на самом `<video>` или на контейнере `.plyrty-root`):
+
+```html
+<video class="plyrty" poster="/preview/cover.jpg">
+    <source src="https://example.com/movie.mp4" type="video/mp4">
+</video>
+```
+
+Постер плавно растворяется, как только начинается воспроизведение.
+
+**Мини-кадры (stop frames)** появляются над прогресс-баром при наведении курсора — только на устройствах с мышью. На телефонах и тач-устройствах они отключаются автоматически, чтобы не занимать и без того небольшой экран.
+
+Поддерживаются два формата:
+
+1. **WebVTT-трек с превью** (стандартный формат с `#xywh=`):
+
+```html
+<video class="plyrty" data-thumbnails="/preview/thumbs.vtt">...</video>
+```
+
+```vtt
+WEBVTT
+
+00:00:00.000 --> 00:00:05.000
+thumbs.jpg#xywh=0,0,160,90
+
+00:00:05.000 --> 00:00:10.000
+thumbs.jpg#xywh=160,0,160,90
+```
+
+2. **Один спрайт-файл с сеткой кадров**:
+
+```html
+<video class="plyrty"
+       data-thumbnails="/preview/sprite.jpg"
+       data-thumbnails-width="160"
+       data-thumbnails-height="90"
+       data-thumbnails-cols="10"
+       data-thumbnails-interval="5">...</video>
+```
+
+`data-thumbnails-width` / `-height` — размер одного кадра, `data-thumbnails-cols` — сколько кадров в строке спрайта, `data-thumbnails-interval` — сколько секунд видео соответствует одному кадру, `data-thumbnails-count` — общее число кадров (необязательно).
+
+Программно те же настройки задаются глобальными хелперами:
+
+```js
+plyrtySetPoster('#myVideo', '/preview/cover.jpg');
+
+plyrtySetThumbnails('#myVideo', '/preview/thumbs.vtt');
+// или спрайтом-объектом:
+plyrtySetThumbnails('#myVideo', {
+    url: '/preview/sprite.jpg',
+    width: 160,
+    height: 90,
+    cols: 10,
+    interval: 5
+});
+```
+
+При смене источника через `plyrtySetSource()` постер и мини-кадры перечитываются из разметки.
+
 ## ⚙️ Конфигурация
 
 ### Плейлисты и эпизоды
