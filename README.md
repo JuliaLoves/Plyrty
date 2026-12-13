@@ -22,6 +22,7 @@ Unlike standard wrappers, Plyrty features a **Smart Auto-Quality** algorithm tha
   - **Bandwidth Probing:** proactively tests network speed before switching quality in "Auto" mode.
   - **No-Reload Logic:** intelligently checks if the calculated "Auto" quality matches the current quality, preventing unnecessary stream resets (`currentHeight === newHeight` check).
   - **Memory:** remembers the last selected auto-quality (`lastAutoHeight`) to instantly apply it during future sessions or toggles.
+  - **Auto by default:** every loaded source starts with **Auto** already selected in the settings menu, and the menu instantly shows the quality Auto resolved to.
 - 📺 **Modern UI:**
   - Custom controls with **Phosphor Icons**.
   - Settings menu for Quality and Playback Speed.
@@ -120,9 +121,10 @@ Available CSS variables include colors, dimensions, and animations that affect t
 
 Standard players often switch quality blindly based on buffer health, leading to "yo-yo" effects. Plyrty improves this by:
 
-1.  **Probing:** When "Auto" is selected, it downloads small chunks of video segments to calculate real-time bandwidth.
-2.  **Verification:** Before switching, it compares the new candidate quality with the currently active one.
-3.  **Stability:** If `currentHeight` equals the new target height, the switch command is aborted, ensuring playback continues smoothly without reloading the media engine.
+1.  **Auto by default:** as soon as a source is loaded, "Auto" is the active quality in the settings menu and the menu shows the quality it resolved to (e.g. `Авто (720p)`).
+2.  **Probing:** for progressive sources with several renditions, "Auto" downloads small chunks of video segments to calculate real-time bandwidth. Adaptive HLS/DASH streams are left to the built-in ABR engine of hls.js/dash.js.
+3.  **Verification:** Before switching, it compares the new candidate quality with the currently active one.
+4.  **Stability:** If `currentHeight` equals the new target height, the switch command is aborted, ensuring playback continues smoothly without reloading the media engine.
 
 ## 🤝 Contributing
 
