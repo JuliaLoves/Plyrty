@@ -72,6 +72,69 @@ plyrtySetSource('#myVideo', 'https://example.com/video.m3u8', 'application/x-mpe
     });
 ```
 
+### Poster and Timeline Thumbnails
+
+**Poster** is the preview image shown before playback starts. The player reads the standard `poster` attribute or `data-poster` (on the `<video>` itself or on its `.plyrty-root` container):
+
+```html
+<video class="plyrty" poster="/preview/cover.jpg">
+    <source src="https://example.com/movie.mp4" type="video/mp4">
+</video>
+```
+
+The poster fades out as soon as playback begins.
+
+**Timeline thumbnails (stop frames)** appear above the progress bar on hover — desktop only. They are disabled automatically on phones and touch-only devices so they never eat the limited screen space.
+
+Two formats are supported:
+
+1. **WebVTT preview track** (the standard `#xywh=` format):
+
+```html
+<video class="plyrty" data-thumbnails="/preview/thumbs.vtt">...</video>
+```
+
+```vtt
+WEBVTT
+
+00:00:00.000 --> 00:00:05.000
+thumbs.jpg#xywh=0,0,160,90
+
+00:00:05.000 --> 00:00:10.000
+thumbs.jpg#xywh=160,0,160,90
+```
+
+2. **A single sprite sheet**:
+
+```html
+<video class="plyrty"
+       data-thumbnails="/preview/sprite.jpg"
+       data-thumbnails-width="160"
+       data-thumbnails-height="90"
+       data-thumbnails-cols="10"
+       data-thumbnails-interval="5">...</video>
+```
+
+`data-thumbnails-width` / `-height` are the size of one frame, `data-thumbnails-cols` is the number of frames per sprite row, `data-thumbnails-interval` is how many seconds of video one frame covers, and `data-thumbnails-count` is the optional total frame count.
+
+The same settings are available through the global helpers:
+
+```js
+plyrtySetPoster('#myVideo', '/preview/cover.jpg');
+
+plyrtySetThumbnails('#myVideo', '/preview/thumbs.vtt');
+// or as a sprite config object:
+plyrtySetThumbnails('#myVideo', {
+    url: '/preview/sprite.jpg',
+    width: 160,
+    height: 90,
+    cols: 10,
+    interval: 5
+});
+```
+
+When the source changes through `plyrtySetSource()`, the poster and thumbnails are re-read from the markup.
+
 ## ⚙️ Configuration
 
 ### Playlists and Episodes

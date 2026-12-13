@@ -44,19 +44,43 @@ const __plyrtyMeta = (globalThis.__plyrtyMeta instanceof WeakMap)
     ? globalThis.__plyrtyMeta
     : (globalThis.__plyrtyMeta = new WeakMap());
 
-window.plyrtySetSource = function (target, url, type = 'application/x-mpegurl', resolutions = null) {
-    const el = typeof target === 'string'
+function resolvePlyrtyElement(target) {
+    return typeof target === 'string'
         ? document.querySelector(target)
         : (target && target.nodeType === 1 ? target : null);
-    if (!el) return Promise.reject(new Error('plyrtySetSource: target not found'));
+}
+
+function resolvePlyrtyApi(target) {
+    const el = resolvePlyrtyElement(target);
+    if (!el) return null;
     let api = __plyrtyMap.get(el);
     if (!api && el.closest) {
         const root = el.closest('.plyrty-root');
         const v = root ? root.querySelector('video') : null;
         if (v) api = __plyrtyMap.get(v);
     }
+    return api || null;
+}
+
+window.plyrtySetSource = function (target, url, type = 'application/x-mpegurl', resolutions = null) {
+    if (!resolvePlyrtyElement(target)) return Promise.reject(new Error('plyrtySetSource: target not found'));
+    const api = resolvePlyrtyApi(target);
     if (!api) return Promise.reject(new Error('plyrtySetSource: player API not found'));
     return api.setSource(url, type, resolutions);
+};
+
+window.plyrtySetPoster = function (target, url) {
+    const api = resolvePlyrtyApi(target);
+    if (!api) return false;
+    api.setPoster(url);
+    return true;
+};
+
+window.plyrtySetThumbnails = function (target, config) {
+    const api = resolvePlyrtyApi(target);
+    if (!api) return false;
+    api.setThumbnails(config);
+    return true;
 };
 
 (() => {
@@ -240,6 +264,24 @@ window.plyrtySetSource = function (target, url, type = 'application/x-mpegurl', 
     function initPlayer(originalVideo, rootEl, Hls, opts = {}) {
         originalVideo.dataset.plyrtyInited = '1';
         originalVideo.controls = false;
+
+        // Attributes may live either on the <video> or on its .plyrty container.
+        const readAttr = (name) => {
+            try {
+                const own = originalVideo.getAttribute(name);
+                if (own !== null && own !== '') return own;
+                if (rootEl && rootEl !== originalVideo && typeof rootEl.getAttribute === 'function') {
+                    const fromRoot = rootEl.getAttribute(name);
+                    if (fromRoot !== null && fromRoot !== '') return fromRoot;
+                }
+            } catch { }
+            return '';
+        };
+
+        const readFlag = (name) => {
+            const value = readAttr(name).trim().toLowerCase();
+            return value !== '' && value !== '0' && value !== 'false' && value !== 'no';
+        };
 
         const norm = (arr) => (arr || []).map(x => ({
             url: x.url,
@@ -481,6 +523,50 @@ window.plyrtySetSource = function (target, url, type = 'application/x-mpegurl', 
         wrapper.appendChild(loader);
         wrapper.appendChild(chromeEl);
         videoWrap.appendChild(originalVideo);
+
+        const posterEl = document.createElement('div');
+        posterEl.className = 'plyrty-poster';
+        posterEl.hidden = true;
+        videoWrap.appendChild(posterEl);
+
+        // ---- Poster / preview image shown before playback ----
+        const applyUrlReplace = (u) => {
+            try {
+                return typeof window.plyrtyUrlReplace === 'function' ? window.plyrtyUrlReplace(u, originalVideo) : u;
+            } catch {
+                return u;
+            }
+        };
+
+        function posterFromMarkup() {
+            return readAttr('data-poster')
+                || readAttr('poster')
+                || (typeof opts.poster === 'string' ? opts.poster : '')
+                || '';
+        }
+
+        function showPoster(url) {
+            const raw = (url !== undefined ? url : posterFromMarkup()) || '';
+            if (!raw) {
+                posterEl.hidden = true;
+                posterEl.classList.remove('is-hidden');
+                posterEl.style.backgroundImage = '';
+                return;
+            }
+            const resolved = applyUrlReplace(raw);
+            posterEl.style.backgroundImage = `url("${String(resolved).replace(/["\\]/g, '\\$&')}")`;
+            posterEl.hidden = false;
+            posterEl.classList.remove('is-hidden');
+        }
+
+        function hidePoster() {
+            if (posterEl.hidden) return;
+            posterEl.classList.add('is-hidden');
+        }
+
+        originalVideo.addEventListener('play', hidePoster);
+        originalVideo.addEventListener('playing', hidePoster);
+        showPoster();
 
         const toastTop = document.createElement('div');
         toastTop.className = 'plyrty-toast plyrty-toast-top';
@@ -1138,10 +1224,205 @@ window.plyrtySetSource = function (target, url, type = 'application/x-mpegurl', 
         let suppressClickUntil = 0;
         let lastTapWasDouble = false;
 
+        const preview = document.createElement('div');
+        preview.className = 'plyrty-progress-preview';
+        preview.hidden = true;
+
+        const previewThumb = document.createElement('div');
+        previewThumb.className = 'plyrty-progress-thumb';
+        previewThumb.hidden = true;
+
         const hoverTip = document.createElement('div');
         hoverTip.className = 'plyrty-progress-tip';
-        hoverTip.hidden = true;
-        progressWrap.appendChild(hoverTip);
+
+        preview.appendChild(previewThumb);
+        preview.appendChild(hoverTip);
+        progressWrap.appendChild(preview);
+
+        // ---- Mini stop-frames (timeline thumbnails) ----
+        const THUMB_DEFAULTS = { width: 160, height: 90, cols: 10, interval: 5 };
+        let thumbConfig = null;
+        let thumbCues = null;
+        let thumbLoadId = 0;
+
+        function attrNumber(name) {
+            const v = parseInt(readAttr(name) || '', 10);
+            return Number.isFinite(v) && v > 0 ? v : 0;
+        }
+
+        function thumbnailsFromMarkup() {
+            const o = opts.thumbnails;
+            if (o && typeof o === 'object') {
+                const vtt = o.vtt || (o.kind === 'vtt' ? o.url : '');
+                if (vtt) return { kind: 'vtt', url: String(vtt) };
+                const url = o.url || o.sprite || '';
+                if (!url) return null;
+                return {
+                    kind: 'sprite',
+                    url: String(url),
+                    width: o.width | 0 || THUMB_DEFAULTS.width,
+                    height: o.height | 0 || THUMB_DEFAULTS.height,
+                    cols: o.cols | 0 || THUMB_DEFAULTS.cols,
+                    interval: o.interval > 0 ? Number(o.interval) : THUMB_DEFAULTS.interval,
+                    count: o.count | 0 || 0
+                };
+            }
+            const attrUrl = readAttr('data-thumbnails')
+                || readAttr('data-preview-vtt')
+                || '';
+            const url = (typeof o === 'string' && o) || attrUrl || '';
+            if (!url) return null;
+            if (/\.vtt(\?|#|$)/i.test(url) || readFlag('data-thumbnails-vtt')) {
+                return { kind: 'vtt', url: String(url).split('#')[0] };
+            }
+            return {
+                kind: 'sprite',
+                url: String(url),
+                width: attrNumber('data-thumbnails-width') || THUMB_DEFAULTS.width,
+                height: attrNumber('data-thumbnails-height') || THUMB_DEFAULTS.height,
+                cols: attrNumber('data-thumbnails-cols') || THUMB_DEFAULTS.cols,
+                interval: attrNumber('data-thumbnails-interval') || THUMB_DEFAULTS.interval,
+                count: attrNumber('data-thumbnails-count')
+            };
+        }
+
+        function parseVttTimestamp(value) {
+            const parts = String(value || '').trim().replace(',', '.').split(':');
+            if (!parts.length || parts.some(part => part === '' || !isFinite(Number(part)))) return 0;
+            const nums = parts.map(Number);
+            if (nums.length === 3) return nums[0] * 3600 + nums[1] * 60 + nums[2];
+            if (nums.length === 2) return nums[0] * 60 + nums[1];
+            return nums[0] || 0;
+        }
+
+        function parseThumbVtt(text, baseUrl) {
+            const cues = [];
+            const blocks = String(text || '').replace(/\r/g, '').split(/\n{2,}/);
+            for (const block of blocks) {
+                const lines = block.split('\n').map(line => line.trim()).filter(Boolean);
+                if (!lines.length) continue;
+                const timeIdx = lines.findIndex(line => line.includes('-->'));
+                if (timeIdx < 0) continue;
+                const parts = lines[timeIdx].split('-->');
+                const start = parseVttTimestamp((parts[0] || '').trim().split(/\s+/)[0]);
+                const end = parseVttTimestamp(((parts[1] || '').trim().split(/\s+/)[0]) || '');
+                const imageLine = lines.slice(timeIdx + 1).join(' ').trim();
+                if (!imageLine) continue;
+                const xy = imageLine.match(/#xywh=(\d+),(\d+),(\d+),(\d+)/i);
+                const rawUrl = imageLine.split('#')[0].trim();
+                if (!rawUrl) continue;
+                let url = rawUrl;
+                try {
+                    url = new URL(rawUrl, baseUrl).href;
+                } catch { }
+                cues.push({
+                    start,
+                    end: end > start ? end : start + THUMB_DEFAULTS.interval,
+                    url,
+                    x: xy ? parseInt(xy[1], 10) | 0 : 0,
+                    y: xy ? parseInt(xy[2], 10) | 0 : 0,
+                    w: xy ? parseInt(xy[3], 10) | 0 : 0,
+                    h: xy ? parseInt(xy[4], 10) | 0 : 0
+                });
+            }
+            return cues.sort((a, b) => a.start - b.start);
+        }
+
+        function preloadThumbImage(url) {
+            if (!url) return;
+            try {
+                const img = new Image();
+                img.decoding = 'async';
+                img.src = url;
+            } catch { }
+        }
+
+        async function loadThumbnails() {
+            const loadId = ++thumbLoadId;
+            thumbCues = null;
+            thumbConfig = thumbnailsFromMarkup();
+            previewThumb.hidden = true;
+            previewThumb.style.backgroundImage = '';
+            if (!thumbConfig) return;
+            if (thumbConfig.kind !== 'vtt') {
+                preloadThumbImage(applyUrlReplace(thumbConfig.url));
+                return;
+            }
+            const url = applyUrlReplace(thumbConfig.url);
+            try {
+                const resp = await fetch(url, { credentials: 'omit' });
+                if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+                const text = await resp.text();
+                if (loadId !== thumbLoadId) return;
+                const cues = parseThumbVtt(text, url);
+                thumbCues = cues.length ? cues : null;
+                if (thumbCues) {
+                    new Set(thumbCues.map(cue => cue.url)).forEach(preloadThumbImage);
+                }
+            } catch (e) {
+                if (loadId !== thumbLoadId) return;
+                thumbCues = null;
+                logger && logger.debug && logger.debug('Plyrty: thumbnails VTT failed to load', e);
+            }
+        }
+
+        function cueForTime(t) {
+            const cues = thumbCues;
+            if (!cues || !cues.length) return null;
+            let lo = 0;
+            let hi = cues.length - 1;
+            let found = null;
+            while (lo <= hi) {
+                const mid = (lo + hi) >> 1;
+                if (cues[mid].start <= t) {
+                    found = cues[mid];
+                    lo = mid + 1;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            return found;
+        }
+
+        function thumbnailsEnabled() {
+            // Phones and other touch-only devices keep the progress bar compact.
+            return isFinePointer && !isMobileCoarse;
+        }
+
+        function updatePreviewThumb(t) {
+            if (!thumbnailsEnabled()) {
+                previewThumb.hidden = true;
+                return;
+            }
+            if (thumbConfig && thumbConfig.kind === 'sprite') {
+                const cfg = thumbConfig;
+                const width = cfg.width || THUMB_DEFAULTS.width;
+                const height = cfg.height || THUMB_DEFAULTS.height;
+                const cols = Math.max(1, cfg.cols || 1);
+                const interval = cfg.interval > 0 ? cfg.interval : THUMB_DEFAULTS.interval;
+                let index = Math.floor((t || 0) / interval);
+                if (index < 0) index = 0;
+                if (cfg.count > 0 && index >= cfg.count) index = cfg.count - 1;
+                previewThumb.style.width = `${width}px`;
+                previewThumb.style.height = `${height}px`;
+                previewThumb.style.backgroundImage = `url("${cfg.url}")`;
+                previewThumb.style.backgroundPosition = `-${(index % cols) * width}px -${Math.floor(index / cols) * height}px`;
+                previewThumb.hidden = false;
+                return;
+            }
+            const cue = cueForTime(t || 0);
+            if (!cue) {
+                previewThumb.hidden = true;
+                return;
+            }
+            previewThumb.style.width = `${cue.w || THUMB_DEFAULTS.width}px`;
+            previewThumb.style.height = `${cue.h || THUMB_DEFAULTS.height}px`;
+            previewThumb.style.backgroundImage = `url("${cue.url}")`;
+            previewThumb.style.backgroundPosition = `-${cue.x}px -${cue.y}px`;
+            previewThumb.hidden = false;
+        }
+
+        loadThumbnails();
 
         originalVideo.addEventListener('loadedmetadata', () => bufferUI.renderHTML5(originalVideo));
         originalVideo.addEventListener('progress', () => bufferUI.renderHTML5(originalVideo));
@@ -1301,12 +1582,12 @@ window.plyrtySetSource = function (target, url, type = 'application/x-mpegurl', 
 
         progressWrap.addEventListener('pointerenter', (e) => {
             if (!isFinePointer) return;
-            hoverTip.hidden = false;
+            preview.hidden = false;
             updateHoverTipByX(e.clientX);
         });
 
         progressWrap.addEventListener('pointerleave', () => {
-            hoverTip.hidden = true;
+            preview.hidden = true;
         });
 
         progressWrap.addEventListener('pointerdown', (e) => {
@@ -1316,13 +1597,16 @@ window.plyrtySetSource = function (target, url, type = 'application/x-mpegurl', 
             } catch { }
             seekAt(e.clientX);
             if (isFinePointer) {
-                hoverTip.hidden = false;
+                preview.hidden = false;
                 updateHoverTipByX(e.clientX);
             }
         });
 
         progressWrap.addEventListener('pointermove', (e) => {
-            if (isFinePointer) updateHoverTipByX(e.clientX);
+            if (isFinePointer) {
+                preview.hidden = false;
+                updateHoverTipByX(e.clientX);
+            }
             if (isScrubbing) seekAt(e.clientX);
         });
 
@@ -1345,8 +1629,11 @@ window.plyrtySetSource = function (target, url, type = 'application/x-mpegurl', 
             const dur = getDurationSafe();
             const t = ratio * (dur || 0);
             hoverTip.textContent = fmt(t);
-            const px = Math.max(6, Math.min(rect.width - 6, xClamped - rect.left));
-            hoverTip.style.left = `${(px / rect.width) * 100}%`;
+            updatePreviewThumb(t);
+            const previewWidth = preview.offsetWidth || 0;
+            const margin = Math.min(rect.width / 2, (previewWidth || 20) / 2 + 2);
+            const px = Math.max(margin, Math.min(rect.width - margin, xClamped - rect.left));
+            preview.style.left = `${px}px`;
         }
 
         function getDurationSafe() {
@@ -2350,6 +2637,10 @@ window.plyrtySetSource = function (target, url, type = 'application/x-mpegurl', 
                 // Every new source starts in Auto quality mode.
                 autoModeControlled = true;
                 autoInit.reset();
+                // A new stream gets its own poster and timeline thumbnails.
+                showPoster();
+                if (!originalVideo.paused) hidePoster();
+                loadThumbnails();
                 try {
                     await loadSource(url, t, opt);
                     if (autoModeControlled && !autoInit.isDone?.()) await autoInit.runOnce(true);
@@ -2367,6 +2658,14 @@ window.plyrtySetSource = function (target, url, type = 'application/x-mpegurl', 
             setVolume: (v) => { originalVideo.volume = clamp01(v); },
             isMuted: () => originalVideo.muted,
             setMuted: (m) => { originalVideo.muted = !!m; },
+            setPoster: (url) => {
+                showPoster(url);
+                if (!originalVideo.paused) hidePoster();
+            },
+            setThumbnails: (config) => {
+                opts.thumbnails = config || null;
+                return loadThumbnails();
+            },
             destroy: () => {
                 try {
                     destroyEngines();
