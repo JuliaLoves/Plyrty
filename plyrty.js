@@ -497,7 +497,8 @@ window.plyrtySetSource = function (target, url, type = 'application/x-mpegurl', 
 
         let hls = null;
         let sourceRequestId = 0;
-        let autoModeControlled = false;
+        // Auto quality is the default mode: the menu must show "Авто" active right away.
+        let autoModeControlled = true;
         let currentHeight = 0;
         let lastSwitchAt = 0;
         const MIN_SWITCH_GAP_MS = 5000;
@@ -524,6 +525,18 @@ window.plyrtySetSource = function (target, url, type = 'application/x-mpegurl', 
 
         function allHeights() {
             const out = new Set();
+            try {
+                const meta = (__plyrtyMeta && __plyrtyMeta.get) ? (__plyrtyMeta.get(originalVideo) || {}) : {};
+                // An explicit quality map (setSource(url, type, resolutions)) wins over
+                // whatever the original <source> tags in the markup still advertise.
+                if (meta._customMap && typeof meta._customMap === 'object') {
+                    Object.keys(meta._customMap).forEach(k => {
+                        const h = parseInt(k, 10) | 0;
+                        if (h) out.add(h);
+                    });
+                    if (out.size) return Array.from(out).filter(Boolean).sort((a, b) => b - a);
+                }
+            } catch { }
             try {
                 const meta = (__plyrtyMeta && __plyrtyMeta.get) ? (__plyrtyMeta.get(originalVideo) || {}) : {};
                 if (Array.isArray(meta.allHeights) && meta.allHeights.length) {
@@ -568,7 +581,8 @@ window.plyrtySetSource = function (target, url, type = 'application/x-mpegurl', 
             menuContent.appendChild(backHeader('Качество'));
             const list = document.createElement('ul');
             list.className = 'plyrty-menu-list';
-            const displayHeight = autoModeControlled ? (currentHeight | 0) : lastAutoHeight;
+            const activeAutoHeight = (currentHeight | 0) || lastAutoHeight;
+            const displayHeight = autoModeControlled ? activeAutoHeight : lastAutoHeight;
             const liAuto = document.createElement('li');
             liAuto.className = 'plyrty-menu-item';
             liAuto.setAttribute('role', 'menuitemradio');
@@ -629,7 +643,8 @@ window.plyrtySetSource = function (target, url, type = 'application/x-mpegurl', 
                             startAutoProbe();
                             const h0 = await pickStartAutoHeight().catch(() => null);
                             if (h0 && h0 !== currentHeight) {
-                                currentHeight = h0;
+                                // Let switchQuality update currentHeight itself; presetting it
+                                // made switchQuality bail out and the auto pick never applied.
                                 lastAutoHeight = h0;
                                 await switchQuality(h0).catch(() => { });
                             }
@@ -736,8 +751,39 @@ window.plyrtySetSource = function (target, url, type = 'application/x-mpegurl', 
             return map[h] || '';
         }
 
+        function normalizeUrl(u) {
+            try {
+                return new URL(u, document.baseURI || window.location.href).href;
+            } catch {
+                return String(u || '');
+            }
+        }
+
+        function isSourceAlreadyLoadedForHeight(h) {
+            const target = resolveQualityUrl(h);
+            if (!target) return false;
+            const rewrite = typeof window.plyrtyUrlReplace === 'function'
+                ? (u) => window.plyrtyUrlReplace(u, originalVideo)
+                : (u) => u;
+            let want = '';
+            try {
+                want = normalizeUrl(rewrite(target));
+            } catch {
+                want = normalizeUrl(target);
+            }
+            if (!want) return false;
+            const candidates = [
+                originalVideo.currentSrc,
+                originalVideo.src,
+                originalVideo.getAttribute('src'),
+                __plyrtyMeta.get(originalVideo)?.lastDashUrl
+            ].filter(Boolean).map(normalizeUrl);
+            return candidates.includes(want);
+        }
+
         async function pickStartAutoHeight() {
-            const hs0 = getAvailableHeights();
+            let hs0 = [];
+            try { hs0 = [...allHeights(), ...getAvailableHeights()]; } catch { hs0 = getAvailableHeights(); }
             const hs = Array.isArray(hs0) ? [...new Set(hs0.map(h => h | 0).filter(Boolean))].sort((a, b) => a - b) : [];
             if (!hs.length) return 0;
             const meta = (__plyrtyMeta?.get?.(originalVideo)) || {};
@@ -853,20 +899,22 @@ window.plyrtySetSource = function (target, url, type = 'application/x-mpegurl', 
             } catch { }
         }
 
-        if (!autoInit.isDone?.()) autoInit.runOnce(true);
-
         function startAutoProbe() {
             if (autoProbeTimer) clearInterval(autoProbeTimer);
             autoProbeTimer = setInterval(async () => {
                 if (!autoModeControlled) return;
                 if (autoProbeBusy) return;
                 if (originalVideo.seeking || originalVideo.readyState < 2) return;
+                // Adaptive streams (HLS/DASH) are driven by their own ABR engine in
+                // auto mode; only progressive sources need the bandwidth probe.
+                if (hls && Array.isArray(hls.levels) && hls.levels.length) return;
+                if (/\.mpd(\?|#|$)/i.test(originalVideo.src || originalVideo.currentSrc || '')) return;
+                if ((__plyrtyMeta.get(originalVideo) || {}).lastDashUrl) return;
                 if (performance.now() - (lastSwitchAt || 0) < (MIN_SWITCH_GAP_MS || 5000)) return;
                 autoProbeBusy = true;
                 try {
                     const h = await pickStartAutoHeight().catch(() => 0);
                     if (h && h !== currentHeight) {
-                        currentHeight = h;
                         lastAutoHeight = h;
                         await switchQuality(h).catch(() => { });
                     }
@@ -928,29 +976,69 @@ window.plyrtySetSource = function (target, url, type = 'application/x-mpegurl', 
         }
 
         async function switchQuality(height) {
-            if (currentHeight && currentHeight === (height | 0)) return;
+            const target = height | 0;
+            const keepAutoMode = autoModeControlled;
             const base = originalVideo.src || originalVideo.currentSrc || "";
-            const isDash = /\.mpd(\?|#|$)/i.test(base) || !!(__plyrtyMeta.get(originalVideo)?.lastDashUrl);
+            const metaNow = __plyrtyMeta.get(originalVideo) || {};
+            const isDash = /\.mpd(\?|#|$)/i.test(base) || !!metaNow.lastDashUrl;
+            const pinnedAt = metaNow._pinnedHeight | 0;
+            const sameAsCurrent = !!currentHeight && currentHeight === target;
+            // In Auto mode a DASH stream must not stay pinned to a single rendition,
+            // so the "already at this height" shortcut does not apply while pinned.
+            const alreadyApplied = sameAsCurrent && (!isDash
+                ? true
+                : (keepAutoMode ? pinnedAt === 0 : pinnedAt === target));
+            if (alreadyApplied) return;
             const wasPlaying = !originalVideo.paused;
             const t = originalVideo.currentTime || 0;
-            const mpd = __plyrtyMeta.get(originalVideo)?.lastDashUrl || (isDash ? base : "");
+            const mpd = metaNow.lastDashUrl || (isDash ? base : "");
             if (!isDash && hls && Array.isArray(hls.levels) && hls.levels.length) {
-                if ((height | 0) === 0) {
-                    hls.currentLevel = -1;
-                    currentHeight = 0;
+                if (keepAutoMode || target === 0) {
+                    // Auto mode: keep hls.js adaptive bitrate in charge and only
+                    // mirror the level that is actually playing for the UI.
                     autoModeControlled = true;
-                } else {
-                    const idx = hls.levels.findIndex(level => (level?.height | 0) === (height | 0));
-                    if (idx < 0) return;
-                    hls.currentLevel = idx;
-                    currentHeight = height | 0;
-                    autoModeControlled = false;
+                    try {
+                        if (hls.currentLevel !== -1) hls.currentLevel = -1;
+                    } catch { }
+                    const heightChanged = syncHeightFromHls();
+                    if (heightChanged) refreshQualityMenuIfOpen();
+                    return;
                 }
+                const idx = hls.levels.findIndex(level => (level?.height | 0) === target);
+                if (idx < 0) return;
+                hls.currentLevel = idx;
+                currentHeight = target;
+                autoModeControlled = false;
+                refreshQualityMenuIfOpen();
+                return;
+            }
+            if (isDash && keepAutoMode) {
+                const masterUrl = metaNow.masterDashUrl || metaNow.currentMpdUrl || '';
+                if (pinnedAt && masterUrl) {
+                    // Coming back from a fixed rendition: restore the full manifest so
+                    // dash.js can adapt again. Resumes at the same position.
+                    __plyrtyMeta.set(originalVideo, { ...metaNow, currentMpdUrl: masterUrl, _pinnedHeight: 0 });
+                    currentHeight = target || currentHeight;
+                    lastAutoHeight = currentHeight;
+                    destroyEngines?.();
+                    loadSource(masterUrl, 'application/dash+xml', { resumeTime: t, autoplay: wasPlaying });
+                    refreshQualityMenuIfOpen();
+                    return;
+                }
+                // Auto on a master manifest: leave ABR alone, just show the target.
+                currentHeight = target || currentHeight;
+                lastAutoHeight = currentHeight;
                 refreshQualityMenuIfOpen();
                 return;
             }
             const urlResolved = resolveQualityUrl(height) || mpd;
             if (!urlResolved) return;
+            if (!isDash && isSourceAlreadyLoadedForHeight(height)) {
+                // Already playing this rendition: just record the choice, no reload.
+                currentHeight = height | 0;
+                refreshQualityMenuIfOpen();
+                return;
+            }
             const type = guessTypeFromUrl(urlResolved);
             const opt = { resumeTime: t, autoplay: wasPlaying };
             currentHeight = height | 0;
@@ -963,7 +1051,7 @@ window.plyrtySetSource = function (target, url, type = 'application/x-mpegurl', 
                     (u) => (typeof window.plyrtyUrlReplace === "function" ? window.plyrtyUrlReplace(u, originalVideo) : u)
                 );
                 const metaA = __plyrtyMeta.get(originalVideo) || {};
-                __plyrtyMeta.set(originalVideo, { ...metaA, currentMpdUrl: filteredUrl });
+                __plyrtyMeta.set(originalVideo, { ...metaA, currentMpdUrl: filteredUrl, _pinnedHeight: currentHeight });
                 destroyEngines?.();
                 loadSource(filteredUrl, "application/dash+xml", opt);
                 return;
@@ -974,8 +1062,27 @@ window.plyrtySetSource = function (target, url, type = 'application/x-mpegurl', 
             refreshQualityMenuIfOpen();
         }
 
+        function syncHeightFromHls() {
+            try {
+                if (!hls || !Array.isArray(hls.levels) || !hls.levels.length) return false;
+                let levelIdx = hls.autoLevelEnabled ? hls.loadLevel : hls.currentLevel;
+                if (levelIdx < 0) levelIdx = hls.loadLevel;
+                const h = hls.levels[levelIdx]?.height | 0;
+                if (!h) return false;
+                const prevAuto = lastAutoHeight | 0;
+                const prevCur = currentHeight | 0;
+                lastAutoHeight = h;
+                if (autoModeControlled) currentHeight = h;
+                return prevAuto !== (lastAutoHeight | 0) || prevCur !== (currentHeight | 0);
+            } catch {
+                return false;
+            }
+        }
+
         function setupHlsBufferHandlers(hlsInstance) {
-            if (!hlsInstance || typeof Hls === 'undefined') return;
+            if (!hlsInstance) return;
+            const HlsEvents = (hlsInstance.constructor && hlsInstance.constructor.Events) || (Hls && Hls.Events);
+            if (!HlsEvents) return;
             const initFromLevelDetails = (details) => {
                 try {
                     const total = Array.isArray(details?.fragments) ? details.fragments.length : 0;
@@ -984,30 +1091,43 @@ window.plyrtySetSource = function (target, url, type = 'application/x-mpegurl', 
                     logger && logger.debug && logger.debug('HLS buffer: init error', e);
                 }
             };
-            hlsInstance.on(Hls.Events.MANIFEST_PARSED, (evt, data) => {
+            hlsInstance.on(HlsEvents.MANIFEST_PARSED, (evt, data) => {
                 const d = data?.levels?.[0]?.details;
                 if (d) initFromLevelDetails(d);
             });
-            hlsInstance.on(Hls.Events.LEVEL_LOADED, (evt, data) => {
+            hlsInstance.on(HlsEvents.LEVEL_LOADED, (evt, data) => {
                 initFromLevelDetails(data?.details);
             });
-            hlsInstance.on(Hls.Events.MANIFEST_PARSED, () => {
+            hlsInstance.on(HlsEvents.MANIFEST_PARSED, () => {
                 if (hlsInstance === hls) {
                     const heights = (hlsInstance.levels || []).map(level => level?.height | 0).filter(Boolean);
                     if (heights.length) {
-                        lastAutoHeight = Math.max(...heights);
+                        if (autoModeControlled) {
+                            // Auto is the default: let hls.js ABR drive the level.
+                            try {
+                                if (hlsInstance.currentLevel !== -1) hlsInstance.currentLevel = -1;
+                            } catch { }
+                            syncHeightFromHls();
+                            if (!currentHeight) lastAutoHeight = Math.max(...heights);
+                        }
                         refreshQualityMenuIfOpen();
                     }
                 }
             });
+            if (HlsEvents.LEVEL_SWITCHED) {
+                hlsInstance.on(HlsEvents.LEVEL_SWITCHED, () => {
+                    if (hlsInstance !== hls) return;
+                    if (syncHeightFromHls()) refreshQualityMenuIfOpen();
+                });
+            }
             const mark = (evt, data) => {
                 if (data && data.frag && Number.isFinite(data.frag.sn)) {
                     bufferUI.markHls(data.frag.sn);
                 }
             };
-            hlsInstance.on(Hls.Events.FRAG_LOADED, mark);
-            if (Hls.Events.FRAG_BUFFERED) {
-                hlsInstance.on(Hls.Events.FRAG_BUFFERED, mark);
+            hlsInstance.on(HlsEvents.FRAG_LOADED, mark);
+            if (HlsEvents.FRAG_BUFFERED) {
+                hlsInstance.on(HlsEvents.FRAG_BUFFERED, mark);
             }
         }
 
@@ -1266,7 +1386,15 @@ window.plyrtySetSource = function (target, url, type = 'application/x-mpegurl', 
         }
 
         const initial = pickInitialSource(sources, originalVideo);
-        loadSource(initial.url, initial.type, opts, originalVideo);
+        const initialLoad = loadSource(initial.url, initial.type, opts, originalVideo);
+
+        // Start in Auto mode as soon as the first source is ready, so the
+        // quality menu shows "Авто" selected without any user action.
+        Promise.resolve(initialLoad)
+            .catch(() => { })
+            .then(() => {
+                if (autoModeControlled && !autoInit.isDone?.()) autoInit.runOnce(true);
+            });
 
         function attachMenuToggler(wrapper, btn, menu, fit) {
             function toggle(open) {
@@ -1369,8 +1497,12 @@ window.plyrtySetSource = function (target, url, type = 'application/x-mpegurl', 
         }
 
         function formatQualityBadge() {
-            const h = currentHeight | 0;
-            return autoModeControlled ? (h ? `Aвто (${h}p)` : '') : (h ? `${h}p` : '');
+            if (autoModeControlled) {
+                const h = (currentHeight | 0) || (lastAutoHeight | 0);
+                return h ? `Авто (${h}p)` : 'Авто';
+            }
+            const fixed = currentHeight | 0;
+            return fixed ? `${fixed}p` : '';
         }
 
         function formatSpeedBadge() {
@@ -2118,6 +2250,22 @@ window.plyrtySetSource = function (target, url, type = 'application/x-mpegurl', 
             try {
                 if (dp && window.dashjs) {
                     const E = window.dashjs.MediaPlayer.events;
+                    if (!dp.__plyrtyQualityHooked && E.QUALITY_CHANGE_RENDERED) {
+                        // Keep the "Авто (Np)" label in sync with what dash.js renders.
+                        dp.__plyrtyQualityHooked = true;
+                        dp.on(E.QUALITY_CHANGE_RENDERED, (e) => {
+                            try {
+                                if (!e || e.mediaType !== 'video' || !autoModeControlled) return;
+                                if ((__plyrtyMeta.get(originalVideo) || {})._pinnedHeight) return;
+                                const reps = dp.getRepresentationsForType?.('video') || dp.getRepresentationsByType?.('video') || [];
+                                const h = reps[e.newQuality]?.height | 0;
+                                if (!h) return;
+                                lastAutoHeight = h;
+                                currentHeight = h;
+                                refreshQualityMenuIfOpen();
+                            } catch { }
+                        });
+                    }
                     if (opt.forceHeight) {
                         try {
                             dp.updateSettings({ streaming: { abr: { autoSwitchBitrate: { video: false } } } });
@@ -2185,16 +2333,26 @@ window.plyrtySetSource = function (target, url, type = 'application/x-mpegurl', 
                 const wasPlaying = !originalVideo.paused;
                 const requestId = ++sourceRequestId;
                 const opt = { autoplay: wasPlaying, resumeTime: 0, requestId };
-                if (resolutions) {
-                    const meta = __plyrtyMeta.get(originalVideo) || {};
-                    __plyrtyMeta.set(originalVideo, { ...meta, _customMap: resolutions });
-                }
+                // Drop everything tied to the previous stream, so its quality map,
+                // DASH URLs or renditions cannot leak into the new source.
+                const prevMeta = __plyrtyMeta.get(originalVideo) || {};
+                const nextMeta = { ...prevMeta };
+                ['lastDashUrl', 'currentMpdUrl', 'masterDashUrl', 'allHeights', 'reps', '_reps', '_pinnedHeight'].forEach(k => {
+                    delete nextMeta[k];
+                });
+                if (resolutions) nextMeta._customMap = resolutions;
+                else delete nextMeta._customMap;
+                __plyrtyMeta.set(originalVideo, nextMeta);
+                dashHeights = undefined;
                 stopAutoProbe();
                 currentHeight = 0;
                 lastAutoHeight = 0;
-                autoModeControlled = false;
+                // Every new source starts in Auto quality mode.
+                autoModeControlled = true;
+                autoInit.reset();
                 try {
                     await loadSource(url, t, opt);
+                    if (autoModeControlled && !autoInit.isDone?.()) await autoInit.runOnce(true);
                     refreshQualityMenuIfOpen();
                 } catch (e) {
                     throw e;
